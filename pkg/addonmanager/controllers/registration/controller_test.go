@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"open-cluster-management.io/addon-framework/pkg/addonmanager/addontesting"
 	"open-cluster-management.io/addon-framework/pkg/agent"
+	addonapiv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
 	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	fakeaddon "open-cluster-management.io/api/client/addon/clientset/versioned/fake"
 	addoninformers "open-cluster-management.io/api/client/addon/informers/externalversions"
@@ -28,6 +30,7 @@ type testAgent struct {
 	registrations         []agent.RegistrationConfig
 	agentInstallNamespace func(ctx context.Context, addon *addonapiv1beta1.ManagedClusterAddOn) (string, error)
 	permissionConfig      agent.PermissionConfigFunc
+	spiffeSupported       agent.SPIFFESupportedFunc
 }
 
 func (t *testAgent) Manifests(ctx context.Context, cluster *clusterv1.ManagedCluster, addon *addonapiv1beta1.ManagedClusterAddOn) ([]runtime.Object, error) {
@@ -47,6 +50,7 @@ func (t *testAgent) GetAgentAddonOptions() agent.AgentAddonOptions {
 				return t.registrations, nil
 			},
 			PermissionConfig: t.permissionConfig,
+			SPIFFESupported:  t.spiffeSupported,
 		},
 	}
 
@@ -101,6 +105,71 @@ func TestReconcile(t *testing.T) {
 				}
 			},
 			testaddon: &testAgent{name: "test", registrations: []agent.RegistrationConfig{}},
+		},
+		{
+			name:    "spiffe supported: the annotation is set first",
+			cluster: []runtime.Object{addontesting.NewManagedCluster("cluster1")},
+			addon: []runtime.Object{addontesting.NewAddon("test", "cluster1", metav1.OwnerReference{
+				Kind: "ClusterManagementAddOn",
+				Name: "test"})},
+			validateAddonActions: func(t *testing.T, actions []clienttesting.Action) {
+				addontesting.AssertActions(t, actions, "patch")
+				patch := actions[0].(clienttesting.PatchActionImpl)
+				if patch.GetSubresource() != "" {
+					t.Errorf("the annotation patch went to subresource %q", patch.GetSubresource())
+				}
+				addOn := &addonapiv1beta1.ManagedClusterAddOn{}
+				if err := json.Unmarshal(patch.Patch, addOn); err != nil {
+					t.Fatal(err)
+				}
+				if addOn.Annotations[addonapiv1alpha1.SPIFFESupportedAnnotationKey] != "true" {
+					t.Errorf("patch %s doesn't set the spiffe-supported annotation", string(patch.Patch))
+				}
+			},
+			testaddon: &testAgent{name: "test", spiffeSupported: agent.AlwaysSPIFFESupported,
+				registrations: []agent.RegistrationConfig{&agent.KubeClientRegistration{}}},
+		},
+		{
+			name:    "spiffe no longer supported: the annotation is removed",
+			cluster: []runtime.Object{addontesting.NewManagedCluster("cluster1")},
+			addon: []runtime.Object{func() *addonapiv1beta1.ManagedClusterAddOn {
+				addon := addontesting.NewAddon("test", "cluster1", metav1.OwnerReference{
+					Kind: "ClusterManagementAddOn",
+					Name: "test"})
+				addon.Annotations = map[string]string{addonapiv1alpha1.SPIFFESupportedAnnotationKey: "true"}
+				return addon
+			}()},
+			validateAddonActions: func(t *testing.T, actions []clienttesting.Action) {
+				addontesting.AssertActions(t, actions, "patch")
+				patch := actions[0].(clienttesting.PatchActionImpl)
+				if patch.GetSubresource() != "" || !strings.Contains(string(patch.Patch), `"addon.open-cluster-management.io/spiffe-supported":null`) {
+					t.Errorf("patch %s/%s doesn't remove the annotation", patch.GetSubresource(), string(patch.Patch))
+				}
+			},
+			testaddon: &testAgent{name: "test",
+				spiffeSupported: func(context.Context, *clusterv1.ManagedCluster, *addonapiv1beta1.ManagedClusterAddOn) (bool, error) {
+					return false, nil
+				},
+				registrations: []agent.RegistrationConfig{&agent.KubeClientRegistration{}}},
+		},
+		{
+			name:    "spiffe supported and annotated: registration goes on",
+			cluster: []runtime.Object{addontesting.NewManagedCluster("cluster1")},
+			addon: []runtime.Object{func() *addonapiv1beta1.ManagedClusterAddOn {
+				addon := addontesting.NewAddon("test", "cluster1", metav1.OwnerReference{
+					Kind: "ClusterManagementAddOn",
+					Name: "test"})
+				addon.Annotations = map[string]string{addonapiv1alpha1.SPIFFESupportedAnnotationKey: "true"}
+				return addon
+			}()},
+			validateAddonActions: func(t *testing.T, actions []clienttesting.Action) {
+				addontesting.AssertActions(t, actions, "patch")
+				if sub := actions[0].(clienttesting.PatchActionImpl).GetSubresource(); sub != "status" {
+					t.Errorf("want a status patch, got subresource %q", sub)
+				}
+			},
+			testaddon: &testAgent{name: "test", spiffeSupported: agent.AlwaysSPIFFESupported,
+				registrations: []agent.RegistrationConfig{&agent.KubeClientRegistration{}}},
 		},
 		{
 			name:    "no owner",
@@ -345,6 +414,12 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		spiffeCase("spiffe - default subject is accepted", &agent.KubeClientRegistration{}, metav1.ConditionTrue, ""),
+		spiffeCase("spiffe - a custom subject is refused", &agent.KubeClientRegistration{User: "custom-user"},
+			metav1.ConditionFalse, ReasonSubjectNotSupportedBySPIFFE),
+		spiffeCase("spiffe - extra groups are refused", &agent.KubeClientRegistration{
+			User: agent.DefaultUser("cluster1", "test", "test"), Groups: []string{"system:masters"}},
+			metav1.ConditionFalse, ReasonSubjectNotSupportedBySPIFFE),
 		{
 			name:    "success - permission ready even with empty kubeClientDriver",
 			cluster: []runtime.Object{addontesting.NewManagedCluster("cluster1")},
@@ -936,5 +1011,50 @@ func TestBuildRegistrationConfigs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func spiffeCase(name string, reg *agent.KubeClientRegistration, status metav1.ConditionStatus, reason string) struct {
+	name                 string
+	addon                []runtime.Object
+	cluster              []runtime.Object
+	testaddon            *testAgent
+	validateAddonActions func(t *testing.T, actions []clienttesting.Action)
+	expectError          bool
+} {
+	addon := addontesting.NewAddon("test", "cluster1", metav1.OwnerReference{Kind: "ClusterManagementAddOn", Name: "test"})
+	addon.Status.Registrations = []addonapiv1beta1.RegistrationConfig{{
+		Type: addonapiv1beta1.KubeClient, KubeClient: &addonapiv1beta1.KubeClientConfig{Driver: agent.SPIFFEDriver}}}
+	return struct {
+		name                 string
+		addon                []runtime.Object
+		cluster              []runtime.Object
+		testaddon            *testAgent
+		validateAddonActions func(t *testing.T, actions []clienttesting.Action)
+		expectError          bool
+	}{
+		name:    name,
+		cluster: []runtime.Object{addontesting.NewManagedCluster("cluster1")},
+		addon:   []runtime.Object{addon},
+		testaddon: &testAgent{name: "test", namespace: "default", registrations: []agent.RegistrationConfig{reg},
+			permissionConfig: func(context.Context, *clusterv1.ManagedCluster, *addonapiv1beta1.ManagedClusterAddOn) error {
+				return nil
+			}},
+		validateAddonActions: func(t *testing.T, actions []clienttesting.Action) {
+			addontesting.AssertActions(t, actions, "patch")
+			addOn := &addonapiv1beta1.ManagedClusterAddOn{}
+			if err := json.Unmarshal(actions[0].(clienttesting.PatchActionImpl).Patch, addOn); err != nil {
+				t.Fatal(err)
+			}
+			cond := meta.FindStatusCondition(addOn.Status.Conditions, addonapiv1beta1.ManagedClusterAddOnRegistrationApplied)
+			if cond == nil || cond.Status != status || (reason != "" && cond.Reason != reason) {
+				t.Errorf("condition %+v, want %s %s", cond, status, reason)
+			}
+			for _, r := range addOn.Status.Registrations {
+				if r.KubeClient != nil && r.KubeClient.Driver != agent.SPIFFEDriver {
+					t.Errorf("driver %q, want spiffe kept", r.KubeClient.Driver)
+				}
+			}
+		},
 	}
 }

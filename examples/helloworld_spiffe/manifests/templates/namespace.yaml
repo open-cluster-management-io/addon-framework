@@ -1,0 +1,5 @@
+# A namespace of the add-on's own, so that only the add-on's pods can use its ServiceAccount there.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .AddonInstallNamespace }}
