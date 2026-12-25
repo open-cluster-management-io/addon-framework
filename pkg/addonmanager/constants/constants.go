@@ -30,6 +30,13 @@ func DeployHostingWorkNamePrefix(addonNamespace, addonName string) string {
 	return fmt.Sprintf("%s-hosting-%s", DeployWorkNamePrefix(addonName), addonNamespace)
 }
 
+// DeployHostingClaimWorkNamePrefix returns the prefix of the name of the works on the hosting cluster that hold the
+// cluster-scoped resources of the addon. It does not start with "<DeployWorkNamePrefix>-hosting-", which would clash
+// with DeployHostingWorkNamePrefix for a managed cluster named "claim-<addonNamespace>".
+func DeployHostingClaimWorkNamePrefix(addonNamespace, addonName string) string {
+	return fmt.Sprintf("%s-claim-%s", DeployWorkNamePrefix(addonName), addonNamespace)
+}
+
 // PreDeleteHookWorkName return the name of pre-delete work for the addon
 func PreDeleteHookWorkName(addonName string) string {
 	return fmt.Sprintf("addon-%s-pre-delete", addonName)

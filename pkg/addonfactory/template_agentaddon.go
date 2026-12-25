@@ -13,6 +13,7 @@ import (
 
 	"open-cluster-management.io/addon-framework/pkg/agent"
 	"open-cluster-management.io/addon-framework/pkg/assets"
+	"open-cluster-management.io/addon-framework/pkg/utils"
 )
 
 // templateBuiltinValues includes the built-in values for template agentAddon.
@@ -146,7 +147,11 @@ func (a *TemplateAgentAddon) getBuiltinValues(
 
 	builtinValues.InstallMode, _ = a.agentAddonOptions.HostedModeInfoFunc(addon, cluster)
 
-	return StructToValues(builtinValues), nil
+	values := StructToValues(builtinValues)
+	if hostedInstanceIDEnabled(a.agentAddonOptions, builtinValues.InstallMode) {
+		values["HostedInstanceID"] = utils.HostedInstanceID(addon.Namespace, addon.Name)
+	}
+	return values, nil
 }
 
 func (a *TemplateAgentAddon) getDefaultValues(

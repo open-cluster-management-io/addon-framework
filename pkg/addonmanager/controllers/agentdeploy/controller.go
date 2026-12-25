@@ -334,11 +334,13 @@ func (c *addonDeployController) sync(ctx context.Context, syncCtx factory.SyncCo
 			newHostingAddonWorksBuilder(agentAddon.GetAgentAddonOptions().HostedModeEnabled, c.workBuilder),
 			addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied,
 		),
-		applyWork:      c.applyWork,
-		deleteWork:     c.workApplier.Delete,
-		getCluster:     c.managedClusterLister.Get,
-		getWorkByAddon: c.getWorksByAddonFn(index.ManifestWorkByHostedAddon),
-		agentAddon:     agentAddon,
+		buildClaimWorks: c.buildHostingClaimWorks,
+		applyWork:       c.applyWork,
+		applyClaimWork:  c.workApplier.Apply,
+		deleteWork:      c.workApplier.Delete,
+		getCluster:      c.managedClusterLister.Get,
+		getWorkByAddon:  c.getWorksByAddonFn(index.ManifestWorkByHostedAddon),
+		agentAddon:      agentAddon,
 	})
 	if !cleanupOnly {
 		syncers = append(syncers, &defaultHookSyncer{
@@ -361,6 +363,7 @@ func (c *addonDeployController) sync(ctx context.Context, syncCtx factory.SyncCo
 		getCluster:           c.managedClusterLister.Get,
 		getWorkByAddon:       c.getWorksByAddonFn(index.ManifestWorkHookByHostedAddon),
 		getDeployWorkByAddon: c.getWorksByAddonFn(index.ManifestWorkByHostedAddon),
+		getClaimObjects:      c.getHostingClaimObjects,
 		agentAddon:           agentAddon,
 	})
 	if !cleanupOnly {
@@ -473,8 +476,7 @@ func (c *addonDeployController) buildDeployManifestWorksFunc(addonWorkBuilder *a
 			return nil, nil, fmt.Errorf("failed to get agentAddon")
 		}
 
-		if agentAddon.GetAgentAddonOptions().ConfigCheckEnabled &&
-			!meta.IsStatusConditionTrue(addon.Status.Conditions, addonapiv1beta1.ManagedClusterAddOnConditionConfigured) {
+		if !isAddonConfigured(agentAddon, addon) {
 			klog.InfoS("Addon configured condition is not set in status", "addonName", addon.Name)
 			return nil, nil, nil
 		}
@@ -530,6 +532,12 @@ func (c *addonDeployController) buildDeployManifestWorksFunc(addonWorkBuilder *a
 	}
 }
 
+// isAddonConfigured returns false when the manifests must not be rendered yet.
+func isAddonConfigured(agentAddon agent.AgentAddon, addon *addonapiv1beta1.ManagedClusterAddOn) bool {
+	return !agentAddon.GetAgentAddonOptions().ConfigCheckEnabled ||
+		meta.IsStatusConditionTrue(addon.Status.Conditions, addonapiv1beta1.ManagedClusterAddOnConditionConfigured)
+}
+
 type buildDeployHookFunc func(
 	ctx context.Context,
 	workNamespace string,
@@ -547,8 +555,7 @@ func (c *addonDeployController) buildHookManifestWorkFunc(addonWorkBuilder *addo
 			return nil, fmt.Errorf("failed to get agentAddon")
 		}
 
-		if agentAddon.GetAgentAddonOptions().ConfigCheckEnabled &&
-			!meta.IsStatusConditionTrue(addon.Status.Conditions, addonapiv1beta1.ManagedClusterAddOnConditionConfigured) {
+		if !isAddonConfigured(agentAddon, addon) {
 			klog.InfoS("Addon configured condition is not set in status", "addonName", addon.Name)
 			return nil, nil
 		}

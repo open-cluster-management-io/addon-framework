@@ -78,6 +78,26 @@ type AgentAddonOptions struct {
 	// +optional
 	HostedModeEnabled bool
 
+	// HostedClusterScopedResourcesEnabled defines whether the framework declares the expected owner of the
+	// cluster-scoped resources that a Hosted mode addon deploys on the hosting cluster. The owner is declared in the
+	// ManifestWork. It has an effect only when HostedModeEnabled is set and the addon is installed in Hosted mode.
+	// If not set, will be defaulted to false.
+	//
+	// This is not ready for use: the cluster-scoped resources are only sent as read-only, and nothing is checked. A
+	// work agent with the ManifestWorkExpectedOwner feature gate enabled will check the owner once these resources
+	// are applied. If the addon has any cluster-scoped resource on the hosting cluster, its namespaced resources on
+	// the hosting cluster are held back. Resources for the managed cluster are still sent. The addon can still be
+	// reported Available in the meantime, for example with HealthProberTypeWork and no WorkProber.
+	//
+	// Set it before any instance of the addon is created, changing it for existing instances is not supported.
+	//
+	// Any cluster-scoped kind other than Namespace, ClusterRole and ClusterRoleBinding, for example StorageClass,
+	// CustomResourceDefinition or a custom kind, needs an entry in ManifestConfigs with the exact group, resource
+	// and name. It must not set metadata.namespace: the hub cannot tell that it is cluster-scoped, and would send it
+	// as a namespaced resource without an expected owner.
+	// +optional
+	HostedClusterScopedResourcesEnabled bool
+
 	// HostedModeInfoFunc returns whether an addon is in hosted mode, and its hosting cluster.
 	HostedModeInfoFunc func(addon *addonapiv1beta1.ManagedClusterAddOn, cluster *clusterv1.ManagedCluster) (string, string)
 

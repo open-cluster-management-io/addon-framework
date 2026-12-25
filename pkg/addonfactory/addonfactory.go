@@ -99,6 +99,15 @@ func (f *AgentAddonFactory) WithAgentHostedModeEnabledOption() *AgentAddonFactor
 	return f
 }
 
+// WithHostedClusterScopedResourcesEnabledOption will declare the expected owner of the cluster-scoped resources on the
+// hosting cluster, and enable the built-in value HostedInstanceID (hostedInstanceID in helm charts) for addons in
+// Hosted mode.
+// See agent.AgentAddonOptions.HostedClusterScopedResourcesEnabled for the current limits.
+func (f *AgentAddonFactory) WithHostedClusterScopedResourcesEnabledOption() *AgentAddonFactory {
+	f.agentAddonOptions.HostedClusterScopedResourcesEnabled = true
+	return f
+}
+
 // WithAgentHostedInfoFn sets the function to get the hosting cluster of an addon in the hosted mode.
 func (f *AgentAddonFactory) WithAgentHostedInfoFn(
 	infoFn func(*addonapiv1beta1.ManagedClusterAddOn, *clusterv1.ManagedCluster) (string, string)) *AgentAddonFactory {
@@ -205,6 +214,13 @@ func (f *AgentAddonFactory) BuildTemplateAgentAddon() (agent.AgentAddon, error) 
 		agentAddon.addTemplateData(file, template)
 	}
 	return agentAddon, nil
+}
+
+// hostedInstanceIDEnabled returns whether the hosted instance ID is injected as a built-in value. It is injected only
+// when it is needed, so that a user value with the same name is not overridden otherwise.
+func hostedInstanceIDEnabled(options agent.AgentAddonOptions, installMode string) bool {
+	return options.HostedModeEnabled && options.HostedClusterScopedResourcesEnabled &&
+		installMode == constants.InstallModeHosted
 }
 
 func validateSupportedConfigGVRs(configGVRs []schema.GroupVersionResource) error {

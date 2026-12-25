@@ -7,6 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 
 	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
@@ -28,6 +29,10 @@ type hostedHookSyncer struct {
 
 	getWorkByAddon       func(addonName, addonNamespace string) ([]*workapiv1.ManifestWork, error)
 	getDeployWorkByAddon func(addonName, addonNamespace string) ([]*workapiv1.ManifestWork, error)
+
+	// getClaimObjects returns the cluster-scoped resources of the addon on the hosting cluster.
+	getClaimObjects func(ctx context.Context, cluster *clusterv1.ManagedCluster,
+		addon *addonapiv1beta1.ManagedClusterAddOn) ([]runtime.Object, error)
 
 	getCluster func(clusterName string) (*clusterv1.ManagedCluster, error)
 
@@ -79,11 +84,23 @@ func (s *hostedHookSyncer) sync(ctx context.Context,
 		return addon, nil
 	}
 
-	// A newly rejected deployment must not gain a pre-delete hook finalizer. Existing deployments
-	// retain their hook behavior so explicit deletion can still complete normally.
+	// A newly rejected deployment, or one held back by its cluster-scoped resources, must not gain a
+	// pre-delete hook finalizer. Existing deployments retain their hook behavior so explicit deletion
+	// can still complete normally.
+	heldBack := false
+	if s.agentAddon.GetAgentAddonOptions().HostedClusterScopedResourcesEnabled {
+		claimObjects, err := s.getClaimObjects(ctx, cluster, addon)
+		if err != nil {
+			return addon, err
+		}
+		heldBack = len(claimObjects) > 0
+	}
 	validity := meta.FindStatusCondition(addon.Status.Conditions,
 		addonapiv1beta1.ManagedClusterAddOnHostingClusterValidity)
 	if validity != nil && validity.Reason == addonapiv1beta1.HostingClusterValidityReasonMismatch {
+		heldBack = true
+	}
+	if heldBack {
 		deployWorks, err := s.getDeployWorkByAddon(addon.Name, addon.Namespace)
 		if err != nil {
 			return addon, err
