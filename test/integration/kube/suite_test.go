@@ -44,6 +44,7 @@ var hubAddonClient addonclient.Interface
 var hubKubeClient kubernetes.Interface
 var testAddonImpl *testAddon
 var testHostedAddonImpl *testAddon
+var testHostedClaimsAddonImpl *testAddon
 var testInstallByLableAddonImpl *testAddon
 var testMultiWorksAddonImpl *testAddon
 var cancel context.CancelFunc
@@ -120,6 +121,15 @@ var _ = ginkgo.BeforeSuite(func(done ginkgo.Done) {
 		hostInfoFn:        constants.GetHostedModeInfo,
 	}
 
+	testHostedClaimsAddonImpl = &testAddon{
+		name:                       "test-hosted-claims",
+		manifests:                  map[string][]runtime.Object{},
+		registrations:              map[string][]agent.RegistrationConfig{},
+		hostedModeEnabled:          true,
+		hostedClusterScopedEnabled: true,
+		hostInfoFn:                 constants.GetHostedModeInfo,
+	}
+
 	testInstallByLableAddonImpl = &testAddon{
 		name:          "test-install-all",
 		manifests:     map[string][]runtime.Object{},
@@ -145,6 +155,8 @@ var _ = ginkgo.BeforeSuite(func(done ginkgo.Done) {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		err = addonManager.AddAgent(testHostedAddonImpl)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = addonManager.AddAgent(testHostedClaimsAddonImpl)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		err = addonManager.AddAgent(testMultiWorksAddonImpl)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		err = addonManager.Start(mgrContext)
@@ -163,15 +175,17 @@ var _ = ginkgo.AfterSuite(func() {
 })
 
 type testAddon struct {
-	name                string
-	manifests           map[string][]runtime.Object
-	registrations       map[string][]agent.RegistrationConfig
-	approveCSR          bool
-	cert                []byte
-	prober              *agent.HealthProber
-	hostedModeEnabled   bool
-	hostInfoFn          func(addon *addonapiv1beta1.ManagedClusterAddOn, cluster *clusterv1.ManagedCluster) (string, string)
-	supportedConfigGVRs []schema.GroupVersionResource
+	name              string
+	manifests         map[string][]runtime.Object
+	registrations     map[string][]agent.RegistrationConfig
+	approveCSR        bool
+	cert              []byte
+	prober            *agent.HealthProber
+	hostedModeEnabled bool
+	// hostedClusterScopedEnabled sets HostedClusterScopedResourcesEnabled
+	hostedClusterScopedEnabled bool
+	hostInfoFn                 func(addon *addonapiv1beta1.ManagedClusterAddOn, cluster *clusterv1.ManagedCluster) (string, string)
+	supportedConfigGVRs        []schema.GroupVersionResource
 }
 
 func (t *testAddon) Manifests(ctx context.Context, cluster *clusterv1.ManagedCluster, addon *addonapiv1beta1.ManagedClusterAddOn) ([]runtime.Object, error) {
@@ -185,6 +199,8 @@ func (t *testAddon) GetAgentAddonOptions() agent.AgentAddonOptions {
 		HostedModeEnabled:   t.hostedModeEnabled,
 		HostedModeInfoFunc:  t.hostInfoFn,
 		SupportedConfigGVRs: t.supportedConfigGVRs,
+
+		HostedClusterScopedResourcesEnabled: t.hostedClusterScopedEnabled,
 	}
 
 	if len(t.registrations) > 0 {

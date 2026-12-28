@@ -37,6 +37,11 @@ func selfReportedHostingCluster(cluster *clusterv1.ManagedCluster) (string, bool
 type hostedSyncer struct {
 	buildWorks buildDeployWorkFunc
 
+	// buildClaimWorks and applyClaimWork handle the cluster-scoped resources on the hosting cluster. They are used
+	// only when the addon sets HostedClusterScopedResourcesEnabled.
+	buildClaimWorks buildDeployWorkFunc
+	applyClaimWork  func(ctx context.Context, work *workapiv1.ManifestWork) (*workapiv1.ManifestWork, error)
+
 	applyWork func(ctx context.Context, appliedType string,
 		work *workapiv1.ManifestWork, addon *addonapiv1beta1.ManagedClusterAddOn) (*workapiv1.ManifestWork, error)
 
@@ -105,11 +110,12 @@ func (s *hostedSyncer) sync(ctx context.Context,
 		return addon, err
 	}
 	declaredHostingWorks := deployWorksInHostingCluster(currentWorks, hostingClusterName, addon)
+	claimWorks := claimWorksInHostingCluster(currentWorks, hostingClusterName, addon)
 
 	// A hosting-cluster annotation change must not silently relocate a running addon. Works from
 	// another namespace are retained until explicit deletion, but they are never passed to the
 	// builder as if they belonged to the newly declared hosting cluster.
-	if len(currentWorks) > 0 && len(declaredHostingWorks) == 0 &&
+	if len(currentWorks) > 0 && len(declaredHostingWorks) == 0 && len(claimWorks) == 0 &&
 		addon.DeletionTimestamp.IsZero() && hostingCluster.DeletionTimestamp.IsZero() {
 		meta.SetStatusCondition(&addon.Status.Conditions, metav1.Condition{
 			Type:    addonapiv1beta1.ManagedClusterAddOnHostingClusterValidity,
@@ -179,6 +185,13 @@ func (s *hostedSyncer) sync(ctx context.Context,
 		return addon, nil
 	}
 
+	if s.agentAddon.GetAgentAddonOptions().HostedClusterScopedResourcesEnabled {
+		pending, err := s.syncClaimWorks(ctx, hostingClusterName, cluster, claimWorks, addon)
+		if err != nil || pending {
+			return addon, err
+		}
+	}
+
 	deployWorks, deleteWorks, err := s.buildWorks(ctx, hostingClusterName, cluster, declaredHostingWorks, addon)
 	if err != nil {
 		return addon, err
@@ -200,6 +213,52 @@ func (s *hostedSyncer) sync(ctx context.Context,
 	}
 
 	return addon, utilerrors.NewAggregate(errs)
+}
+
+// syncClaimWorks applies the ManifestWorks of the cluster-scoped resources. It returns true when the addon has such
+// resources, the caller must then leave the runtime ManifestWorks as they are.
+func (s *hostedSyncer) syncClaimWorks(ctx context.Context,
+	hostingClusterName string,
+	cluster *clusterv1.ManagedCluster,
+	existingWorks []*workapiv1.ManifestWork,
+	addon *addonapiv1beta1.ManagedClusterAddOn) (bool, error) {
+	works, deleteWorks, err := s.buildClaimWorks(ctx, hostingClusterName, cluster, existingWorks, addon)
+	if err != nil {
+		return false, err
+	}
+
+	var errs []error
+	for _, work := range deleteWorks {
+		if err := s.deleteWork(ctx, work.Namespace, work.Name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// applyWork is not used here, it reports the hosting manifests as applied once the work is applied.
+	appliedWorks := make([]*workapiv1.ManifestWork, 0, len(works))
+	for _, work := range works {
+		appliedWork, err := s.applyClaimWork(ctx, work)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		appliedWorks = append(appliedWorks, appliedWork)
+	}
+
+	if err := utilerrors.NewAggregate(errs); err != nil {
+		meta.SetStatusCondition(&addon.Status.Conditions, metav1.Condition{
+			Type:    addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied,
+			Status:  metav1.ConditionFalse,
+			Reason:  addonapiv1beta1.AddonManifestAppliedReasonWorkApplyFailed,
+			Message: fmt.Sprintf("failed to apply manifestWork: %v", err),
+		})
+		return false, err
+	}
+	if len(works) == 0 {
+		return false, nil
+	}
+	setHostingClaimsPending(addon, hostingClusterName, appliedWorks)
+	return true, nil
 }
 
 // cleanupDeployWork will delete the hosting manifestWork and cache. if the hostingClusterName is empty, will try
@@ -231,7 +290,20 @@ func deployWorksInHostingCluster(
 	hostingClusterName string,
 	addon *addonapiv1beta1.ManagedClusterAddOn,
 ) []*workapiv1.ManifestWork {
-	prefix := constants.DeployHostingWorkNamePrefix(addon.Namespace, addon.Name)
+	return worksInHostingCluster(works, hostingClusterName,
+		constants.DeployHostingWorkNamePrefix(addon.Namespace, addon.Name))
+}
+
+func claimWorksInHostingCluster(
+	works []*workapiv1.ManifestWork,
+	hostingClusterName string,
+	addon *addonapiv1beta1.ManagedClusterAddOn,
+) []*workapiv1.ManifestWork {
+	return worksInHostingCluster(works, hostingClusterName,
+		constants.DeployHostingClaimWorkNamePrefix(addon.Namespace, addon.Name))
+}
+
+func worksInHostingCluster(works []*workapiv1.ManifestWork, hostingClusterName, prefix string) []*workapiv1.ManifestWork {
 	var matched []*workapiv1.ManifestWork
 	for _, work := range works {
 		if work.Namespace == hostingClusterName && strings.HasPrefix(work.Name, prefix) {

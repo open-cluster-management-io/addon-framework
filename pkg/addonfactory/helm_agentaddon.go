@@ -25,6 +25,7 @@ import (
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 
 	"open-cluster-management.io/addon-framework/pkg/agent"
+	"open-cluster-management.io/addon-framework/pkg/utils"
 )
 
 // helmBuiltinValues includes the built-in values for helm agentAddon.
@@ -262,6 +263,9 @@ func (a *HelmAgentAddon) getBuiltinValues(
 	if err != nil {
 		klog.Errorf("failed to convert builtinValues to values %v.err:%v", builtinValues, err)
 		return nil, err
+	}
+	if hostedInstanceIDEnabled(a.agentAddonOptions, builtinValues.InstallMode) {
+		helmBuiltinValues["hostedInstanceID"] = utils.HostedInstanceID(addon.Namespace, addon.Name)
 	}
 	return helmBuiltinValues, nil
 }
