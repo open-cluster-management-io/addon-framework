@@ -64,6 +64,21 @@ func filterHostingClaimObjects(objects []runtime.Object) ([]runtime.Object, erro
 	return claimObjects, nil
 }
 
+// rejectHostingClaimObjects returns an error when the objects of the runtime ManifestWorks contain a claim. The claims
+// are looked up in an earlier render, and the config of the addon may have changed since then. A claim must not get into
+// a runtime ManifestWork, where nothing checks its owner. The retry sends it in a claim ManifestWork.
+func rejectHostingClaimObjects(objects []runtime.Object) error {
+	claimObjects, err := filterHostingClaimObjects(objects)
+	if err != nil {
+		return err
+	}
+	if len(claimObjects) > 0 {
+		return fmt.Errorf("the rendered manifests changed during the sync and now contain %d cluster-scoped hosting "+
+			"manifests", len(claimObjects))
+	}
+	return nil
+}
+
 // newHostingClaims resolves the resource of each claim object and stamps the owner annotation on a copy of it.
 // The result is sorted, because the order of rendered manifests is not stable and must not change the ManifestWork.
 func newHostingClaims(claimObjects []runtime.Object, owner string,

@@ -43,10 +43,17 @@ const (
 type claimsAgent struct {
 	objects []runtime.Object
 	options agent.AgentAddonOptions
+	// render replaces objects when it is set. It gets the number of the Manifests call, starting at 1.
+	render func(call int) []runtime.Object
+	calls  int
 }
 
 func (a *claimsAgent) Manifests(context.Context, *clusterv1.ManagedCluster,
 	*addonapiv1beta1.ManagedClusterAddOn) ([]runtime.Object, error) {
+	a.calls++
+	if a.render != nil {
+		return a.render(a.calls), nil
+	}
 	return a.objects, nil
 }
 
@@ -206,6 +213,34 @@ func (h *claimsHub) assertHostingCondition(status metav1.ConditionStatus, reason
 func (h *claimsHub) assertNoWorkWrites() {
 	h.t.Helper()
 	addontesting.AssertNoActions(h.t, h.workClient.Actions())
+}
+
+func (h *claimsHub) hostingCondition() *metav1.Condition {
+	h.t.Helper()
+	return meta.FindStatusCondition(h.addon().Status.Conditions, addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied)
+}
+
+func (h *claimsHub) updateWork(work *workapiv1.ManifestWork) {
+	h.t.Helper()
+	if _, err := h.workClient.WorkV1().ManifestWorks(work.Namespace).Update(
+		context.Background(), work, metav1.UpdateOptions{}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// completeHook reports the job "default/hook" of the hook work as completed.
+func (h *claimsHub) completeHook(hookWork *workapiv1.ManifestWork) {
+	h.t.Helper()
+	meta.SetStatusCondition(&hookWork.Status.Conditions,
+		metav1.Condition{Type: workapiv1.WorkAvailable, Status: metav1.ConditionTrue})
+	completed := "True"
+	hookWork.Status.ResourceStatus.Manifests = []workapiv1.ManifestCondition{{
+		ResourceMeta: workapiv1.ManifestResourceMeta{
+			Group: "batch", Resource: "jobs", Name: "hook", Namespace: "default"},
+		StatusFeedbacks: workapiv1.StatusFeedbackResult{Values: []workapiv1.FeedbackValue{{
+			Name: "JobComplete", Value: workapiv1.FieldValue{Type: workapiv1.String, String: &completed}}}},
+	}}
+	h.updateWork(hookWork)
 }
 
 func hostedAddon(hostingCluster string) *addonapiv1beta1.ManagedClusterAddOn {
@@ -634,18 +669,7 @@ func TestHostingClaimsWithNamespaceDeletion(t *testing.T) {
 		if hookWork == nil {
 			t.Fatal("expected the pre-delete hook work")
 		}
-		hookWork.Status.Conditions = []metav1.Condition{{Type: workapiv1.WorkAvailable, Status: metav1.ConditionTrue}}
-		completed := "True"
-		hookWork.Status.ResourceStatus.Manifests = []workapiv1.ManifestCondition{{
-			ResourceMeta: workapiv1.ManifestResourceMeta{
-				Group: "batch", Resource: "jobs", Name: "hook", Namespace: "default"},
-			StatusFeedbacks: workapiv1.StatusFeedbackResult{Values: []workapiv1.FeedbackValue{{
-				Name: "JobComplete", Value: workapiv1.FieldValue{Type: workapiv1.String, String: &completed}}}},
-		}}
-		if _, err := hub.workClient.WorkV1().ManifestWorks("cluster2").Update(
-			context.Background(), hookWork, metav1.UpdateOptions{}); err != nil {
-			t.Fatal(err)
-		}
+		hub.completeHook(hookWork)
 		assertDeleted(t, hub)
 	})
 }
@@ -839,5 +863,194 @@ func TestHostingClaimsDisabled(t *testing.T) {
 	hub.mustSync(1)
 	if hub.work("cluster1", "addon-test-deploy-0") == nil {
 		t.Error("expected the work of the default mode")
+	}
+}
+
+// The config of an addon can change between two renders of the same sync.
+func TestHostingClaimsRenderedDuringSync(t *testing.T) {
+	namespace := claimObject("v1", "Namespace", "ns1")
+	// In one sync the managed works are rendered first, then the claims, the runtime works and the hook.
+	const runtimeRender = 3
+
+	for _, running := range []bool{false, true} {
+		for firstCall := 1; firstCall <= 5; firstCall++ {
+			t.Run(fmt.Sprintf("running %v, namespace since render %d", running, firstCall), func(t *testing.T) {
+				var works []*workapiv1.ManifestWork
+				if running {
+					works = append(works, hostingWork(testRuntimeWork, "cluster2",
+						addontesting.NewHostingUnstructured("v1", "ConfigMap", "default", "old")))
+				}
+				testAgent := newClaimsAgent(true)
+				testAgent.render = func(call int) []runtime.Object {
+					if call < firstCall {
+						return []runtime.Object{runtimeObject()}
+					}
+					return []runtime.Object{runtimeObject(), namespace}
+				}
+				hub := newClaimsHub(t, testAgent, hostedAddon("cluster2"), works...)
+				assertNoWritableNamespace := func() {
+					t.Helper()
+					work := hub.work("cluster2", testRuntimeWork)
+					if work == nil {
+						return
+					}
+					for _, manifest := range work.Spec.Workload.Manifests {
+						if strings.Contains(string(manifest.Raw), `"kind":"Namespace"`) {
+							t.Errorf("unexpected namespace in the runtime work: %s", manifest.Raw)
+						}
+					}
+				}
+
+				err := hub.sync()
+				if (err != nil) != (firstCall == runtimeRender) {
+					t.Errorf("unexpected sync result: %v", err)
+				}
+				if firstCall == runtimeRender {
+					hub.assertNoWorkWrites()
+					hub.assertHostingCondition(metav1.ConditionFalse,
+						addonapiv1beta1.AddonManifestAppliedReasonWorkApplyFailed, "cluster-scoped")
+				}
+				assertNoWritableNamespace()
+
+				hub.mustSync(1)
+				assertNoWritableNamespace()
+				work := hub.work("cluster2", testClaimWork)
+				if work == nil {
+					t.Fatal("expected a claim work")
+				}
+				if len(work.Spec.ManifestConfigs) != 1 ||
+					work.Spec.ManifestConfigs[0].UpdateStrategy.Type != workapiv1.UpdateStrategyTypeReadOnly {
+					t.Errorf("expected a read-only claim, got %+v", work.Spec.ManifestConfigs)
+				}
+				hub.assertHostingCondition(metav1.ConditionFalse,
+					addonapiv1beta1.AddonHostingManifestAppliedReasonClaimsPending, "")
+			})
+		}
+	}
+}
+
+func TestHostingRuntimeWithoutClaims(t *testing.T) {
+	hub := newClaimsHub(t, newClaimsAgent(true, runtimeObject()), hostedAddon("cluster2"))
+	hub.mustSync(1)
+	if hub.work("cluster2", testRuntimeWork) == nil {
+		t.Error("expected a runtime work")
+	}
+	if hub.work("cluster2", testClaimWork) != nil {
+		t.Error("unexpected claim work")
+	}
+}
+
+func TestHostingClaimsPendingWithHook(t *testing.T) {
+	hookWorkName := constants.PreDeleteHookHostingWorkName("cluster1", "test")
+	newDeletingHub := func(t *testing.T, enabled bool, objects ...runtime.Object) *claimsHub {
+		addon := addontesting.SetAddonDeletionTimestamp(hostedAddon("cluster2"), time.Now())
+		addon = addontesting.SetAddonFinalizers(addon,
+			addonapiv1beta1.AddonHostingManifestFinalizer, addonapiv1beta1.AddonHostingPreDeleteHookFinalizer)
+		objects = append(objects, runtimeObject(), addontesting.NewHostedHookJob("hook", "default"))
+		return newClaimsHub(t, newClaimsAgent(enabled, objects...), addon,
+			hostingWork(testRuntimeWork, "cluster2", runtimeObject()))
+	}
+	hookWork := func(t *testing.T, hub *claimsHub) *workapiv1.ManifestWork {
+		t.Helper()
+		work := hub.work("cluster2", hookWorkName)
+		if work == nil {
+			t.Fatal("expected the pre-delete hook work")
+		}
+		return work
+	}
+	namespace := claimObject("v1", "Namespace", "ns1")
+	pending := addonapiv1beta1.AddonHostingManifestAppliedReasonClaimsPending
+	pendingMessage := "cluster2/" + testClaimWork + " does not report condition HostingResourceClaimSupported"
+
+	cases := []struct {
+		name        string
+		hookApplied metav1.ConditionStatus
+		reason      string
+		message     string
+	}{
+		{name: "hook is not reported yet", reason: pending, message: pendingMessage},
+		{name: "hook is applied", hookApplied: metav1.ConditionTrue, reason: pending, message: pendingMessage},
+		{
+			name:        "hook is not applied",
+			hookApplied: metav1.ConditionFalse,
+			reason:      addonapiv1beta1.AddonManifestAppliedReasonManifestsApplyFailed,
+			message:     "failed to apply the manifests of addon",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			hub := newDeletingHub(t, true, namespace)
+			hub.mustSync(1)
+			work := hookWork(t, hub)
+			if c.hookApplied != "" {
+				work.Status.Conditions = []metav1.Condition{{Type: workapiv1.WorkApplied, Status: c.hookApplied}}
+				hub.updateWork(work)
+				hub.mustSync(1)
+			}
+			hub.assertHostingCondition(metav1.ConditionFalse, c.reason, c.message)
+
+			// move the transition into the past, so that a change of it is visible
+			addon := hub.addon()
+			condition := meta.FindStatusCondition(addon.Status.Conditions,
+				addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied)
+			condition.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+			if _, err := hub.addons.AddonV1beta1().ManagedClusterAddOns("cluster1").Update(
+				context.Background(), addon, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			hub.mustSync(2)
+			if got := hub.hostingCondition(); !equality.Semantic.DeepEqual(got, condition) {
+				t.Errorf("expected the condition to stay %+v, got %+v", condition, got)
+			}
+
+			hub.completeHook(hookWork(t, hub))
+			hub.mustSync(3)
+			if finalizers := hub.addon().Finalizers; len(finalizers) != 0 {
+				t.Errorf("unexpected finalizers %v", finalizers)
+			}
+			for _, name := range []string{testRuntimeWork, testClaimWork, hookWorkName} {
+				if hub.work("cluster2", name) != nil {
+					t.Errorf("expected work %s to be deleted", name)
+				}
+			}
+		})
+	}
+
+	t.Run("hook apply error", func(t *testing.T) {
+		hub := newDeletingHub(t, true, namespace)
+		hub.workClient.PrependReactor("create", "manifestworks",
+			func(action clienttesting.Action) (bool, runtime.Object, error) {
+				work := action.(clienttesting.CreateAction).GetObject().(*workapiv1.ManifestWork)
+				if work.Name != hookWorkName {
+					return false, nil, nil
+				}
+				return true, nil, fmt.Errorf("create hook failed")
+			})
+		if err := hub.sync(); err == nil {
+			t.Error("expected an error")
+		}
+		hub.assertHostingCondition(metav1.ConditionFalse,
+			addonapiv1beta1.AddonManifestAppliedReasonWorkApplyFailed, "create hook failed")
+	})
+
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("no claims, option enabled %v", enabled), func(t *testing.T) {
+			var objects []runtime.Object
+			if !enabled {
+				// not a claim without the option
+				objects = append(objects, namespace)
+			}
+			hub := newDeletingHub(t, enabled, objects...)
+			hub.mustSync(1)
+			if condition := hub.hostingCondition(); condition != nil {
+				t.Errorf("unexpected condition %+v", condition)
+			}
+			work := hookWork(t, hub)
+			work.Status.Conditions = []metav1.Condition{{Type: workapiv1.WorkApplied, Status: metav1.ConditionTrue}}
+			hub.updateWork(work)
+			hub.mustSync(1)
+			hub.assertHostingCondition(metav1.ConditionTrue,
+				addonapiv1beta1.AddonManifestAppliedReasonManifestsApplied, "")
+		})
 	}
 }

@@ -500,6 +500,20 @@ func (c *addonDeployController) buildDeployManifestWorksFunc(addonWorkBuilder *a
 			mode, _ = agentAddon.GetAgentAddonOptions().HostedModeInfoFunc(addon, cluster)
 		}
 
+		if appliedType == addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied &&
+			mode == constants.InstallModeHosted &&
+			agentAddon.GetAgentAddonOptions().HostedClusterScopedResourcesEnabled {
+			if err := rejectHostingClaimObjects(objects); err != nil {
+				meta.SetStatusCondition(&addon.Status.Conditions, metav1.Condition{
+					Type:    appliedType,
+					Status:  metav1.ConditionFalse,
+					Reason:  addonapiv1beta1.AddonManifestAppliedReasonWorkApplyFailed,
+					Message: fmt.Sprintf("failed to build manifestwork: %v", err),
+				})
+				return nil, nil, err
+			}
+		}
+
 		manifestOptions, err := getManifestConfigOption(ctx, agentAddon, cluster, addon)
 		if err != nil {
 			return nil, nil, fmt.Errorf("get manifest config option error: %v", err)

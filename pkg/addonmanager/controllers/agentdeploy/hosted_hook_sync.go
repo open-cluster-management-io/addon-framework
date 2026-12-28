@@ -137,7 +137,7 @@ func (s *hostedHookSyncer) sync(ctx context.Context,
 	// 1. the HookManifestCompleted condition is false.
 	// 2. there is no this condition.
 	if !meta.IsStatusConditionTrue(addon.Status.Conditions, addonapiv1beta1.ManagedClusterAddOnHookManifestCompleted) {
-		hookWork, err = s.applyWork(ctx, addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied, hookWork, addon)
+		hookWork, err = s.applyHookWork(ctx, hookWork, addon)
 		if err != nil {
 			return addon, err
 		}
@@ -188,6 +188,27 @@ func (s *hostedHookSyncer) sync(ctx context.Context,
 	}
 
 	return addon, nil
+}
+
+// applyHookWork applies the hook manifestWork. The runtime manifests may still be held back by the cluster-scoped
+// resources, so an applied or not yet reported hook must not replace the ClaimsPending condition of the hostedSyncer.
+func (s *hostedHookSyncer) applyHookWork(ctx context.Context, hookWork *workapiv1.ManifestWork,
+	addon *addonapiv1beta1.ManagedClusterAddOn) (*workapiv1.ManifestWork, error) {
+	appliedType := addonapiv1beta1.ManagedClusterAddOnHostingManifestApplied
+	condition := meta.FindStatusCondition(addon.Status.Conditions, appliedType)
+	if !s.agentAddon.GetAgentAddonOptions().HostedClusterScopedResourcesEnabled || condition == nil ||
+		condition.Reason != addonapiv1beta1.AddonHostingManifestAppliedReasonClaimsPending {
+		return s.applyWork(ctx, appliedType, hookWork, addon)
+	}
+
+	// copy it, applyWork changes the condition in place
+	claimsPending := *condition
+	hookWork, err := s.applyWork(ctx, appliedType, hookWork, addon)
+	// the condition is False only when the hook failed, keep that failure visible
+	if err == nil && !meta.IsStatusConditionFalse(addon.Status.Conditions, appliedType) {
+		meta.SetStatusCondition(&addon.Status.Conditions, claimsPending)
+	}
+	return hookWork, err
 }
 
 // cleanupHookWork will delete the hosting pre-delete hook manifestWork and remove the finalizer,
